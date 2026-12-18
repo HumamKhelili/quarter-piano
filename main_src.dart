@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -42,81 +41,168 @@ class DualManualPianoPage extends StatefulWidget {
 }
 
 class _DualManualPianoPageState extends State<DualManualPianoPage> {
-  static const int _topStartMidi = 36; // C2 -> B4 (3 octaves)
-  static const int _bottomStartMidi = 60; // C4 -> B6 (3 octaves; use 72 for C5 -> B7)
-  static const int _poolSize = 10;
+  static const int _octavesPerManual = 2;
+  static const int _topStartMidi = 48; // C3 -> B4 (use 36 for C2 -> B3)
+  static const int _bottomStartMidi = 72; // C5 -> B6 (use 60 for C4 -> B5)
+
+  static const int _sampleRate = 44100;
+  static const double _duration = 1.1;
+  static const int _expectedWavBytes = 44 + 48510 * 2; // 44100 * 1.1 = 48510
+
+  static const int _poolSize = 8;
   static const List<String> _noteNames = [
     'C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B',
   ];
 
   final List<AudioPlayer> _players = [];
   int _nextPlayer = 0;
+  PlayerMode _playerMode = PlayerMode.mediaPlayer;
+  Future<void>? _initFuture;
+  bool _switchingMode = false;
 
   final Map<String, Future<String>> _wavFutures = {};
   Directory? _tempDir;
+  String? _lastError;
 
   // Global quarter-tone toggles (0..11) + per-key overrides (MIDI XOR)
   final Set<int> _quarterClasses = {};
   final Set<int> _toggledMidis = {};
   bool _singleKeyEditMode = false;
 
-  // Reference count per MIDI note so overlapping C4 presses never conflict
+  // Reference count per MIDI note (safe even if ranges overlap)
   final Map<int, int> _activeCounts = {};
 
   @override
   void initState() {
     super.initState();
-    _initAudio();
+    _initFuture = _initAudio();
   }
 
   Future<void> _initAudio() async {
-    await AudioPlayer.global.setAudioContext(
-      AudioContext(
-        android: AudioContextAndroid(
-          audioFocus: AndroidAudioFocus.none,
-          usageType: AndroidUsageType.game,
-          contentType: AndroidContentType.sonification,
+    try {
+      await AudioPlayer.global.setAudioContext(
+        AudioContext(
+          android: AudioContextAndroid(
+            isSpeakerphoneOn: false,
+            stayAwake: false,
+            contentType: AndroidContentType.music,
+            usageType: AndroidUsageType.media,
+            audioFocus: AndroidAudioFocus.none,
+          ),
         ),
-      ),
-    );
-
-    for (int i = 0; i < _poolSize; i++) {
-      final player = AudioPlayer();
-      await player.setPlayerMode(PlayerMode.mediaPlayer);
-      await player.setReleaseMode(ReleaseMode.stop);
-      _players.add(player);
+      );
+    } catch (_) {
+      // Proceed with default platform AudioContext if custom context fails.
     }
 
+    await _rebuildPlayers();
     _prewarmNormalNotes();
   }
 
+  Future<void> _rebuildPlayers() async {
+    final oldPlayers = List<AudioPlayer>.from(_players);
+    _players.clear();
+    _nextPlayer = 0;
+
+    for (final p in oldPlayers) {
+      try {
+        await p.dispose();
+      } catch (_) {}
+    }
+
+    final created = <AudioPlayer>[];
+    for (int i = 0; i < _poolSize; i++) {
+      try {
+        final player = AudioPlayer();
+        await player.setPlayerMode(_playerMode);
+        await player.setReleaseMode(ReleaseMode.stop);
+        await player.setVolume(1.0);
+        created.add(player);
+      } catch (e) {
+        if (created.isEmpty) {
+          _reportError('Audio init: $e');
+          break;
+        }
+      }
+    }
+
+    if (!mounted) {
+      for (final p in created) {
+        try {
+          await p.dispose();
+        } catch (_) {}
+      }
+      return;
+    }
+
+    _players.addAll(created);
+  }
+
+  void _reportError(String message) {
+    if (!mounted) return;
+    setState(() {
+      _lastError = message;
+    });
+  }
+
+  Iterable<int> _visibleMidis() {
+    final midis = <int>{};
+    const count = _octavesPerManual * 12;
+    for (int i = 0; i < count; i++) {
+      midis.add(_topStartMidi + i);
+      midis.add(_bottomStartMidi + i);
+    }
+    return midis;
+  }
+
   Future<void> _prewarmNormalNotes() async {
-    for (int midi = _topStartMidi; midi <= _bottomStartMidi + 35; midi++) {
+    for (final midi in _visibleMidis()) {
       if (!mounted) return;
-      await _ensureWavFile(midi, false);
+      try {
+        await _ensureWavFile(midi, false);
+      } catch (_) {
+        // Disk cache optional; BytesSource fallback handles playback.
+        return;
+      }
+      await Future<void>.delayed(Duration.zero);
     }
   }
 
   void _prewarmQuarterClass(int pitchClass) {
-    for (int midi = _topStartMidi; midi <= _bottomStartMidi + 35; midi++) {
+    for (final midi in _visibleMidis()) {
       if (midi % 12 == pitchClass) {
-        _ensureWavFile(midi, true);
+        _ensureWavFile(midi, true).catchError((_) => '');
       }
     }
+  }
+
+  Uint8List _wavBytesFor(int midi, bool quarterDown) {
+    final shiftedMidi = midi - (quarterDown ? 0.5 : 0.0);
+    final freq = 440.0 * math.pow(2.0, (shiftedMidi - 69.0) / 12.0).toDouble();
+    return _generatePianoWavBytes(
+      freq,
+      sampleRate: _sampleRate,
+      duration: _duration,
+    );
   }
 
   Future<String> _ensureWavFile(int midi, bool quarterDown) {
     final key = '${midi}_${quarterDown ? 1 : 0}';
     return _wavFutures.putIfAbsent(key, () async {
-      final dir = _tempDir ??= await getTemporaryDirectory();
-      final file = File('${dir.path}/qtp_$key.wav');
-      if (!await file.exists()) {
-        final shiftedMidi = midi - (quarterDown ? 0.5 : 0.0);
-        final freq = 440.0 * math.pow(2.0, (shiftedMidi - 69.0) / 12.0).toDouble();
-        final bytes = await Isolate.run(() => _generatePianoWavBytes(freq));
-        await file.writeAsBytes(bytes, flush: true);
+      try {
+        final dir = _tempDir ??= await getTemporaryDirectory();
+        final file = File('${dir.path}/qtp2_$key.wav');
+        final valid =
+            (await file.exists()) && (await file.length()) == _expectedWavBytes;
+        if (!valid) {
+          final bytes = _wavBytesFor(midi, quarterDown);
+          await file.writeAsBytes(bytes, flush: true);
+        }
+        return file.path;
+      } catch (e) {
+        _wavFutures.remove(key);
+        rethrow;
       }
-      return file.path;
     });
   }
 
@@ -125,14 +211,62 @@ class _DualManualPianoPageState extends State<DualManualPianoPage> {
   }
 
   Future<void> _playMidi(int midi) async {
-    if (_players.isEmpty) return;
-    final path = await _ensureWavFile(midi, _isQuarterTone(midi));
-    if (!mounted) return;
+    if (_players.isEmpty) {
+      await (_initFuture ??= _initAudio());
+      if (_players.isEmpty || !mounted) return;
+    }
 
     final player = _players[_nextPlayer];
     _nextPlayer = (_nextPlayer + 1) % _players.length;
-    await player.stop();
-    await player.play(DeviceFileSource(path));
+
+    final quarterDown = _isQuarterTone(midi);
+    Source source;
+    try {
+      final path = await _ensureWavFile(midi, quarterDown);
+      source = DeviceFileSource(path);
+    } catch (_) {
+      source = BytesSource(_wavBytesFor(midi, quarterDown));
+    }
+
+    if (!mounted) return;
+
+    try {
+      if (player.state == PlayerState.playing ||
+          player.state == PlayerState.paused) {
+        try {
+          await player.stop();
+        } catch (_) {}
+      }
+      await player.play(source, volume: 1.0);
+    } catch (e) {
+      if (_playerMode == PlayerMode.mediaPlayer && source is DeviceFileSource) {
+        try {
+          await player.play(
+            BytesSource(_wavBytesFor(midi, quarterDown)),
+            volume: 1.0,
+          );
+          return;
+        } catch (e2) {
+          _reportError('Play failed: $e2');
+          return;
+        }
+      }
+      _reportError('Play failed: $e');
+    }
+  }
+
+  Future<void> _togglePlayerMode() async {
+    if (_switchingMode) return;
+    _switchingMode = true;
+    final nextMode = _playerMode == PlayerMode.mediaPlayer
+        ? PlayerMode.lowLatency
+        : PlayerMode.mediaPlayer;
+    setState(() {
+      _playerMode = nextMode;
+      _lastError = null;
+    });
+    await _rebuildPlayers();
+    _switchingMode = false;
   }
 
   void _handleNoteDown(int midi) {
@@ -142,7 +276,7 @@ class _DualManualPianoPageState extends State<DualManualPianoPage> {
           _toggledMidis.add(midi);
         }
       });
-      _playMidi(midi); // Immediate audible preview
+      _playMidi(midi);
       return;
     }
 
@@ -183,7 +317,9 @@ class _DualManualPianoPageState extends State<DualManualPianoPage> {
   @override
   void dispose() {
     for (final player in _players) {
-      player.dispose();
+      try {
+        player.dispose();
+      } catch (_) {}
     }
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -200,9 +336,39 @@ class _DualManualPianoPageState extends State<DualManualPianoPage> {
         child: Column(
           children: [
             _buildTopBar(hasAnyTuning),
+            if (_lastError != null)
+              Container(
+                width: double.infinity,
+                color: const Color(0xFF7F1D1D),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _lastError!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ),
+                    GestureDetector(
+                      onTap: () => setState(() => _lastError = null),
+                      child: const Icon(
+                        Icons.close,
+                        color: Colors.white,
+                        size: 16,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             Expanded(
               child: _PianoManual(
                 startMidi: _topStartMidi,
+                octaves: _octavesPerManual,
                 activeMidis: activeMidis,
                 allowSlide: !_singleKeyEditMode,
                 isQuarterTone: _isQuarterTone,
@@ -222,6 +388,7 @@ class _DualManualPianoPageState extends State<DualManualPianoPage> {
             Expanded(
               child: _PianoManual(
                 startMidi: _bottomStartMidi,
+                octaves: _octavesPerManual,
                 activeMidis: activeMidis,
                 allowSlide: !_singleKeyEditMode,
                 isQuarterTone: _isQuarterTone,
@@ -236,6 +403,8 @@ class _DualManualPianoPageState extends State<DualManualPianoPage> {
   }
 
   Widget _buildTopBar(bool hasAnyTuning) {
+    final isMedia = _playerMode == PlayerMode.mediaPlayer;
+
     return Container(
       height: 44,
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
@@ -297,6 +466,33 @@ class _DualManualPianoPageState extends State<DualManualPianoPage> {
           ),
           const SizedBox(width: 6),
           GestureDetector(
+            onTap: _togglePlayerMode,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              decoration: BoxDecoration(
+                color: const Color(0xFF1E293B),
+                borderRadius: BorderRadius.circular(5),
+                border: Border.all(
+                  color: isMedia
+                      ? const Color(0xFF475569)
+                      : const Color(0xFF38BDF8),
+                ),
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                isMedia ? 'MP' : 'LL',
+                style: TextStyle(
+                  color: isMedia
+                      ? const Color(0xFFCBD5E1)
+                      : const Color(0xFF7DD3FC),
+                  fontSize: 11,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          GestureDetector(
             onTap: () {
               setState(() {
                 _singleKeyEditMode = !_singleKeyEditMode;
@@ -336,7 +532,9 @@ class _DualManualPianoPageState extends State<DualManualPianoPage> {
             icon: Icon(
               Icons.restart_alt,
               size: 20,
-              color: hasAnyTuning ? const Color(0xFF38BDF8) : const Color(0xFF475569),
+              color: hasAnyTuning
+                  ? const Color(0xFF38BDF8)
+                  : const Color(0xFF475569),
             ),
           ),
         ],
@@ -348,6 +546,7 @@ class _DualManualPianoPageState extends State<DualManualPianoPage> {
 class _PianoManual extends StatefulWidget {
   const _PianoManual({
     required this.startMidi,
+    required this.octaves,
     required this.activeMidis,
     required this.allowSlide,
     required this.isQuarterTone,
@@ -356,6 +555,7 @@ class _PianoManual extends StatefulWidget {
   });
 
   final int startMidi;
+  final int octaves;
   final Set<int> activeMidis;
   final bool allowSlide;
   final bool Function(int midi) isQuarterTone;
@@ -383,22 +583,24 @@ class _PianoManualState extends State<_PianoManual> {
       return null;
     }
 
-    final whiteW = maxW / 21.0;
-    final blackW = whiteW * 0.60;
+    final whiteCount = widget.octaves * 7;
+    final whiteW = maxW / whiteCount;
+    final blackW = whiteW * 0.58;
     final blackH = maxH * 0.58;
 
     if (pos.dy <= blackH) {
-      for (int oct = 0; oct < 3; oct++) {
+      for (int oct = 0; oct < widget.octaves; oct++) {
         for (final entry in _blackBoundary.entries) {
           final centerX = (oct * 7 + entry.value) * whiteW;
-          if (pos.dx >= centerX - blackW / 2 && pos.dx <= centerX + blackW / 2) {
+          if (pos.dx >= centerX - blackW / 2 &&
+              pos.dx <= centerX + blackW / 2) {
             return widget.startMidi + oct * 12 + entry.key;
           }
         }
       }
     }
 
-    final whiteIndex = (pos.dx / whiteW).floor().clamp(0, 20);
+    final whiteIndex = (pos.dx / whiteW).floor().clamp(0, whiteCount - 1);
     final oct = whiteIndex ~/ 7;
     final degree = whiteIndex % 7;
     return widget.startMidi + oct * 12 + _whiteSemitones[degree];
@@ -410,8 +612,9 @@ class _PianoManualState extends State<_PianoManual> {
       builder: (context, constraints) {
         final maxW = constraints.maxWidth;
         final maxH = constraints.maxHeight;
-        final whiteW = maxW / 21.0;
-        final blackW = whiteW * 0.60;
+        final whiteCount = widget.octaves * 7;
+        final whiteW = maxW / whiteCount;
+        final blackW = whiteW * 0.58;
         final blackH = maxH * 0.58;
 
         return Listener(
@@ -449,10 +652,11 @@ class _PianoManualState extends State<_PianoManual> {
             children: [
               // White keys
               Row(
-                children: List.generate(21, (i) {
+                children: List.generate(whiteCount, (i) {
                   final oct = i ~/ 7;
                   final degree = i % 7;
-                  final midi = widget.startMidi + oct * 12 + _whiteSemitones[degree];
+                  final midi =
+                      widget.startMidi + oct * 12 + _whiteSemitones[degree];
                   final isPressed = widget.activeMidis.contains(midi);
                   final isQuarter = widget.isQuarterTone(midi);
                   final isC = degree == 0;
@@ -462,20 +666,24 @@ class _PianoManualState extends State<_PianoManual> {
                     child: Container(
                       height: maxH,
                       decoration: BoxDecoration(
-                        color: isPressed ? const Color(0xFFBFDBFE) : Colors.white,
+                        color:
+                            isPressed ? const Color(0xFFBFDBFE) : Colors.white,
                         border: Border.all(
                           color: const Color(0xFF94A3B8),
-                          width: 0.6,
+                          width: 0.7,
                         ),
                       ),
-                      padding: const EdgeInsets.only(bottom: 6),
+                      padding: const EdgeInsets.only(bottom: 7),
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.end,
                         children: [
                           if (isQuarter)
                             Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
-                              margin: const EdgeInsets.only(bottom: 3),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 1,
+                              ),
+                              margin: const EdgeInsets.only(bottom: 4),
                               decoration: BoxDecoration(
                                 color: const Color(0xFF0284C7),
                                 borderRadius: BorderRadius.circular(3),
@@ -484,7 +692,7 @@ class _PianoManualState extends State<_PianoManual> {
                                 '¼♭',
                                 style: TextStyle(
                                   color: Colors.white,
-                                  fontSize: 8.5,
+                                  fontSize: 9.5,
                                   fontWeight: FontWeight.bold,
                                 ),
                               ),
@@ -494,7 +702,7 @@ class _PianoManualState extends State<_PianoManual> {
                               'C$octaveNum',
                               style: const TextStyle(
                                 color: Color(0xFF334155),
-                                fontSize: 10,
+                                fontSize: 11,
                                 fontWeight: FontWeight.w700,
                               ),
                             ),
@@ -505,7 +713,7 @@ class _PianoManualState extends State<_PianoManual> {
                 }),
               ),
               // Black keys
-              for (int oct = 0; oct < 3; oct++)
+              for (int oct = 0; oct < widget.octaves; oct++)
                 for (final entry in _blackBoundary.entries)
                   Builder(
                     builder: (_) {
@@ -525,7 +733,7 @@ class _PianoManualState extends State<_PianoManual> {
                                 ? const Color(0xFF1D4ED8)
                                 : const Color(0xFF0F172A),
                             borderRadius: const BorderRadius.vertical(
-                              bottom: Radius.circular(4),
+                              bottom: Radius.circular(5),
                             ),
                             border: Border.all(
                               color: const Color(0xFF020617),
@@ -533,11 +741,11 @@ class _PianoManualState extends State<_PianoManual> {
                             ),
                           ),
                           alignment: Alignment.bottomCenter,
-                          padding: const EdgeInsets.only(bottom: 6),
+                          padding: const EdgeInsets.only(bottom: 8),
                           child: isQuarter
                               ? Container(
-                                  width: 8,
-                                  height: 8,
+                                  width: 10,
+                                  height: 10,
                                   decoration: const BoxDecoration(
                                     color: Color(0xFF38BDF8),
                                     shape: BoxShape.circle,
@@ -559,8 +767,8 @@ class _PianoManualState extends State<_PianoManual> {
 /// Pure-Dart 16-bit mono PCM WAV synthesis (piano-like harmonics & smooth decay).
 Uint8List _generatePianoWavBytes(
   double freq, {
-  int sampleRate = 22050,
-  double duration = 1.2,
+  int sampleRate = 44100,
+  double duration = 1.1,
 }) {
   final numSamples = (sampleRate * duration).round();
   final dataSize = numSamples * 2;
@@ -587,27 +795,29 @@ Uint8List _generatePianoWavBytes(
   byteData.setUint32(40, dataSize, Endian.little);
 
   final twoPiF = 2.0 * math.pi * freq;
-  final decayRate = 2.8 + (freq / 600.0).clamp(0.0, 3.0);
-  final attackSamples = (sampleRate * 0.008);
-  final tailSamples = (sampleRate * 0.04);
+  final decayRate = 2.5 + (freq / 700.0).clamp(0.0, 2.5);
+  final attackSamples = sampleRate * 0.006;
+  final tailSamples = sampleRate * 0.04;
 
   for (int i = 0; i < numSamples; i++) {
     final t = i / sampleRate;
     final attack = i < attackSamples ? (i / attackSamples) : 1.0;
-    final tail = (numSamples - i) < tailSamples ? ((numSamples - i) / tailSamples) : 1.0;
+    final tail =
+        (numSamples - i) < tailSamples ? ((numSamples - i) / tailSamples) : 1.0;
 
-    double sample = 0.60 * math.sin(twoPiF * t) * math.exp(-decayRate * t);
+    double sample = 0.65 * math.sin(twoPiF * t) * math.exp(-decayRate * t);
     if (freq * 2 < sampleRate * 0.45) {
-      sample += 0.25 * math.sin(twoPiF * 2 * t) * math.exp(-decayRate * 1.6 * t);
+      sample += 0.28 * math.sin(twoPiF * 2 * t) * math.exp(-decayRate * 1.5 * t);
     }
     if (freq * 3 < sampleRate * 0.45) {
-      sample += 0.12 * math.sin(twoPiF * 3 * t) * math.exp(-decayRate * 2.4 * t);
+      sample += 0.14 * math.sin(twoPiF * 3 * t) * math.exp(-decayRate * 2.2 * t);
     }
     if (freq * 4 < sampleRate * 0.45) {
-      sample += 0.05 * math.sin(twoPiF * 4 * t) * math.exp(-decayRate * 2.4 * t);
+      sample += 0.06 * math.sin(twoPiF * 4 * t) * math.exp(-decayRate * 2.6 * t);
     }
 
-    final intSample = (sample * attack * tail * 28000).round().clamp(-32767, 32767);
+    final intSample =
+        (sample * attack * tail * 27000).round().clamp(-32767, 32767);
     byteData.setInt16(44 + i * 2, intSample, Endian.little);
   }
 
