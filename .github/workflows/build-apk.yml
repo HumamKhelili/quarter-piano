@@ -1,4 +1,4 @@
-name: Build Flutter APK
+name: Build Flutter APK (arm64-v8a)
 
 on:
   push:
@@ -25,16 +25,44 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Create project, add code and build APK
+      - name: Locate source file, create project and build arm64-v8a APK
+        shell: bash
         run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+
+          echo "=== Repo root files ==="
+          ls -lab
+
+          SRC=""
+          if [ -f "./main_src.dart" ]; then
+            SRC="./main_src.dart"
+          else
+            SRC="$(find . -maxdepth 3 -type f -not -path '*/.git/*' -not -path '*/.github/*' \( -iname '*main_src*' -o -iname '*.dart*' \) | head -n 1 || true)"
+          fi
+
+          if [ -z "$SRC" ]; then
+            echo "ERROR: Could not find main_src.dart (or any .dart file) in $GITHUB_WORKSPACE"
+            find . -maxdepth 3 -not -path '*/.git/*' -print
+            exit 1
+          fi
+
+          echo "Using source file: [$SRC]"
+
+          rm -rf quarter_piano
           flutter create quarter_piano --platforms=android
-          cp main_src.dart quarter_piano/lib/main.dart
+          cp -- "$SRC" quarter_piano/lib/main.dart
+
           cd quarter_piano
           flutter pub add audioplayers path_provider
-          flutter build apk --release
+          flutter build apk --release --target-platform android-arm64 --split-per-abi
 
-      - name: Upload APK artifact
+          echo "=== Generated APK files ==="
+          ls -lh build/app/outputs/flutter-apk/
+
+      - name: Upload arm64-v8a APK
         uses: actions/upload-artifact@v4
         with:
-          name: quarter-piano-apk
-          path: quarter_piano/build/app/outputs/flutter-apk/app-release.apk
+          name: quarter-piano-arm64-v8a-apk
+          path: quarter_piano/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          if-no-files-found: error
